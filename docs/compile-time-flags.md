@@ -147,6 +147,8 @@ Legend: ✅ = enabled/true, blank = disabled/false, ? = unknown/undefined
   - src/app/mqtt_manager.h
 - **HAS_SD_CARD**
   - src/app/app.ino
+  - src/app/eink_it8951_renderer.cpp
+  - src/app/photoframe_sd.cpp
 - **HAS_TOUCH**
   - src/app/app.ino
   - src/app/board_config.h
@@ -163,6 +165,8 @@ Legend: ✅ = enabled/true, blank = disabled/false, ? = unknown/undefined
   - src/app/board_config.h
   - src/app/touch_drivers.cpp
   - src/app/touch_manager.cpp
+- **EINK_IT8951_TIMING**
+  - src/app/eink_it8951_renderer.cpp
 - **IMAGE_API_DECODE_HEADROOM_BYTES**
   - src/app/board_config.h
 - **IMAGE_API_DEFAULT_TIMEOUT_MS**
@@ -185,6 +189,10 @@ Legend: ✅ = enabled/true, blank = disabled/false, ? = unknown/undefined
   - src/app/board_config.h
 - **PROJECT_DISPLAY_NAME**
   - src/app/board_config.h
+- **SD_POWER_EN_ACTIVE_HIGH**
+  - src/app/photoframe_sd.cpp
+- **SD_POWER_EN_PIN**
+  - src/app/photoframe_sd.cpp
 - **TFT_BACKLIGHT_PWM_CHANNEL**
   - src/app/board_config.h
 - **WIFI_MAX_ATTEMPTS**

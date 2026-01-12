@@ -144,18 +144,16 @@ find_arduino_cli() {
 }
 
 # Auto-detect serial port
-# Returns /dev/ttyUSB0 if exists, otherwise /dev/ttyACM0
-# Returns exit code 1 if no port found
+# Prefers USB-CDC style ports (/dev/ttyACM*) over USB-UART bridges (/dev/ttyUSB*).
+# Returns exit code 1 if no port found.
 find_serial_port() {
-    if [ -e /dev/ttyUSB0 ]; then
-        echo "/dev/ttyUSB0"
-        return 0
-    elif [ -e /dev/ttyACM0 ]; then
-        echo "/dev/ttyACM0"
-        return 0
-    else
-        return 1
-    fi
+    for candidate in /dev/ttyACM0 /dev/ttyACM1 /dev/ttyUSB0 /dev/ttyUSB1; do
+        if [[ -e "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
 }
 
 # Get board name (identity function now - board names are the keys)

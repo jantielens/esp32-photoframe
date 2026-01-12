@@ -53,6 +53,23 @@ def parse_boards_from_config_sh(config_sh: Path) -> List[str]:
     return ordered
 
 
+def parse_boards_from_repo_config(root: Path) -> List[str]:
+    """Return board names from the effective repo config.
+
+    The bash scripts source `config.sh`, which may optionally source `config.project.sh`.
+    For reporting purposes, prefer `config.project.sh` when it exists and defines boards,
+    falling back to `config.sh` otherwise.
+    """
+
+    config_project_sh = root / "config.project.sh"
+    if config_project_sh.exists():
+        boards = parse_boards_from_config_sh(config_project_sh)
+        if boards:
+            return boards
+
+    return parse_boards_from_config_sh(root / "config.sh")
+
+
 def strip_line_comment(value: str) -> str:
     # Remove // comments (naive but works for this repo’s header style)
     if "//" in value:
@@ -517,10 +534,9 @@ def replace_marked_section(document: str, marker: str, replacement: str) -> str:
 
 def cmd_build(args: argparse.Namespace) -> None:
     root = repo_root()
-    config_sh = root / "config.sh"
     board = args.board
 
-    boards = parse_boards_from_config_sh(config_sh)
+    boards = parse_boards_from_repo_config(root)
     if board not in boards:
         raise SystemExit(
             f"Unknown board '{board}'. Expected one of: " + ", ".join(boards)
@@ -647,12 +663,11 @@ def merge_descriptions_prefer_first(
 def cmd_md(args: argparse.Namespace) -> None:
     root = repo_root()
 
-    config_sh = root / "config.sh"
     board_config_h = root / "src" / "app" / "board_config.h"
     lv_conf_h = root / "src" / "app" / "lv_conf.h"
     src_root = root / "src"
 
-    boards = parse_boards_from_config_sh(config_sh)
+    boards = parse_boards_from_repo_config(root)
     defaults, _unconditional = parse_board_config_defaults(board_config_h)
     descriptions = parse_board_config_descriptions(board_config_h)
 

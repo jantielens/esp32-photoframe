@@ -5,9 +5,18 @@
 #include "log_manager.h"
 #include "mqtt_manager.h"
 #include "device_telemetry.h"
+#include "photoframe_sd.h"
+#include "eink_it8951_renderer.h"
+#include "boot_modes.h"
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <lwip/netif.h>
+
+#include <esp_sleep.h>
+
+#if HAS_BUTTON
+#include <driver/rtc_io.h>
+#endif
 
 #if HAS_DISPLAY
 #include "display_manager.h"
@@ -21,6 +30,184 @@
 // Configuration
 DeviceConfig device_config;
 bool config_loaded = false;
+static RunMode g_run_mode = RunMode::Portal;
+
+static const char* run_mode_to_string(RunMode mode)
+{
+  switch (mode) {
+    case RunMode::Portal: return "Portal";
+    case RunMode::PhotoframeSd: return "PhotoframeSd";
+    case RunMode::PhotoframeNetFetch: return "PhotoframeNetFetch";
+    default: return "Unknown";
+  }
+}
+
+// Key handling
+#if HAS_BUTTON
+static constexpr uint32_t KEY_HOLD_THRESHOLD_MS = 1500;
+
+static KeyBootAction detect_key_action(esp_sleep_wakeup_cause_t wake_cause)
+{
+  // Configure the pin early for reliable reads (active-low)
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
+
+  // If the user already released it by the time we sample, treat EXT0 wake as a click.
+  bool is_pressed_now = (digitalRead(BUTTON_PIN) == LOW);
+  if (!is_pressed_now) {
+    return (wake_cause == ESP_SLEEP_WAKEUP_EXT0) ? KeyBootAction::Click : KeyBootAction::None;
+  }
+
+  // Button is currently pressed at boot; decide click vs hold.
+  const uint32_t start_ms = millis();
+  while ((millis() - start_ms) < KEY_HOLD_THRESHOLD_MS) {
+    if (digitalRead(BUTTON_PIN) != LOW) {
+      return KeyBootAction::Click;
+    }
+    delay(10);
+  }
+
+  return KeyBootAction::Hold;
+}
+#endif
+
+// Cache wake/key info early (so hold works even if boot takes a while)
+static esp_sleep_wakeup_cause_t g_wake_cause = ESP_SLEEP_WAKEUP_UNDEFINED;
+#if HAS_BUTTON
+static KeyBootAction g_key_action = KeyBootAction::None;
+#endif
+
+static void log_wake_and_key_action()
+{
+  switch (g_wake_cause) {
+    case ESP_SLEEP_WAKEUP_TIMER:
+      Logger.logMessage("Wake", "Wake reason: TIMER");
+      break;
+    case ESP_SLEEP_WAKEUP_EXT0:
+#if HAS_BUTTON
+      Logger.logMessagef("Wake", "Wake reason: KEY (GPIO%d)", BUTTON_PIN);
+#else
+      Logger.logMessage("Wake", "Wake reason: EXT0");
+#endif
+      break;
+    case ESP_SLEEP_WAKEUP_UNDEFINED:
+      Logger.logMessage("Wake", "Wake reason: UNDEFINED (cold boot / reset)");
+      break;
+    default:
+      Logger.logMessagef("Wake", "Wake reason: %d", (int)g_wake_cause);
+      break;
+  }
+
+#if HAS_BUTTON
+  switch (g_key_action) {
+    case KeyBootAction::Click:
+      Logger.logMessage("Key", "Action: CLICK");
+      break;
+    case KeyBootAction::Hold:
+      Logger.logMessagef("Key", "Action: HOLD (>%lums)", (unsigned long)KEY_HOLD_THRESHOLD_MS);
+      break;
+    case KeyBootAction::None:
+    default:
+      break;
+  }
+#endif
+}
+
+static void configure_sleep_wake_sources(uint32_t sleep_seconds)
+{
+#if HAS_BUTTON
+  // KEY button wake (active-low). GPIO21 is RTC-capable on ESP32-S2.
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  rtc_gpio_pullup_en((gpio_num_t)BUTTON_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BUTTON_PIN);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0);
+  Logger.logMessagef("Photoframe", "Enabled KEY wake on GPIO%d (LOW)", BUTTON_PIN);
+#endif
+
+  esp_sleep_enable_timer_wakeup((uint64_t)sleep_seconds * 1000000ULL);
+}
+
+static void enter_deep_sleep_seconds(uint32_t sleep_seconds)
+{
+  Logger.logMessagef("Photoframe", "Sleeping for %lu seconds", (unsigned long)sleep_seconds);
+  delay(100);
+  configure_sleep_wake_sources(sleep_seconds);
+  esp_deep_sleep_start();
+  while (true) { delay(1000); }
+}
+
+static RunMode decide_run_mode()
+{
+  if (!config_loaded) {
+    return RunMode::Portal;
+  }
+
+#if HAS_BUTTON
+  // KISS: if the button is held at boot, enter portal regardless of wake cause.
+  if (g_key_action == KeyBootAction::Hold) {
+    return RunMode::Portal;
+  }
+#endif
+
+  // Future hook: if a config flag is added to fetch images over the network,
+  // switch to PhotoframeNetFetch here.
+  const bool net_fetch_enabled = false;
+  if (net_fetch_enabled) {
+    return RunMode::PhotoframeNetFetch;
+  }
+
+  return RunMode::PhotoframeSd;
+}
+
+static void start_wifi_and_portal()
+{
+  // Register WiFi event handlers for connection lifecycle
+  WiFi.onEvent(onWiFiConnected, ARDUINO_EVENT_WIFI_STA_CONNECTED);
+  WiFi.onEvent(onWiFiGotIP, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent(onWiFiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+  #if HAS_DISPLAY
+  display_manager_set_splash_status("Connecting WiFi...");
+  #endif
+
+  if (!config_loaded) {
+    Logger.logMessage("Main", "No config - starting AP mode");
+    web_portal_start_ap();
+  } else {
+    Logger.logMessage("Main", "Config loaded - connecting to WiFi");
+    if (connect_wifi()) {
+      start_mdns();
+    } else {
+      // Hard reset retry - WiFi hardware may be in bad state
+      Logger.logMessage("Main", "WiFi failed - attempting hard reset");
+      Logger.logBegin("WiFi Hard Reset");
+      WiFi.mode(WIFI_OFF);
+      delay(1000);
+      WiFi.mode(WIFI_STA);
+      delay(500);
+      Logger.logEnd("Reset complete");
+
+      if (connect_wifi()) {
+        start_mdns();
+      } else {
+        Logger.logMessage("Main", "WiFi failed after reset - fallback to AP");
+        web_portal_start_ap();
+      }
+    }
+  }
+
+  // Initialize web portal AFTER WiFi is started
+  web_portal_init(&device_config);
+
+  #if HAS_MQTT
+  // Initialize MQTT manager (will only connect/publish when configured)
+  char sanitized[CONFIG_DEVICE_NAME_MAX_LEN];
+  config_manager_sanitize_device_name(device_config.device_name, sanitized, sizeof(sanitized));
+  mqtt_manager.begin(&device_config, device_config.device_name, sanitized);
+  #endif
+
+}
 
 #if HAS_MQTT
 MqttManager mqtt_manager;
@@ -63,10 +250,11 @@ void setup()
   Logger.begin(115200);
   delay(1000);
 
-  // Register WiFi event handlers for connection lifecycle
-  WiFi.onEvent(onWiFiConnected, ARDUINO_EVENT_WIFI_STA_CONNECTED);
-  WiFi.onEvent(onWiFiGotIP, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-  WiFi.onEvent(onWiFiDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  // Capture wake + key state early (before WiFi / portal init) so holds register.
+  g_wake_cause = esp_sleep_get_wakeup_cause();
+#if HAS_BUTTON
+  g_key_action = detect_key_action(g_wake_cause);
+#endif
 
   Logger.logBegin("System Boot");
   Logger.logLinef("Firmware: v%s", FIRMWARE_VERSION);
@@ -133,7 +321,7 @@ void setup()
   device_telemetry_init();
 
   // Start CPU monitoring background task
-  device_telemetry_start_cpu_monitoring();
+  // NOTE: CPU monitoring is started only in portal mode (saves cycles in photoframe mode).
 
   // Try to load saved configuration
   #if HAS_DISPLAY
@@ -148,6 +336,22 @@ void setup()
     device_config.magic = CONFIG_MAGIC;
   }
 
+  // ---- Phase-1 photoframe POC ----
+  // SD init is cheap; keep it enabled always.
+  bool sd_ok = false;
+  #if HAS_SD_CARD
+  sd_ok = photoframe_sd_init();
+  #endif
+
+  // Decide run mode after config load and key detection.
+  g_run_mode = decide_run_mode();
+  Logger.logMessagef("Main", "Run mode: %s", run_mode_to_string(g_run_mode));
+
+  // Start background CPU monitoring only when we're going to stay awake.
+  if (g_run_mode == RunMode::Portal) {
+    device_telemetry_start_cpu_monitoring();
+  }
+
   // Re-apply brightness from loaded config (display was initialized before config load)
   #if HAS_DISPLAY && HAS_BACKLIGHT
   Logger.logLinef("Main: Applying loaded brightness: %d%%", device_config.backlight_brightness);
@@ -159,70 +363,58 @@ void setup()
   screen_saver_manager_init(&device_config);
   #endif
 
-  // Start WiFi BEFORE initializing web server (critical for ESP32-C3)
-  #if HAS_DISPLAY
-  display_manager_set_splash_status("Connecting WiFi...");
-  #endif
+  if (g_run_mode == RunMode::Portal) {
+    start_wifi_and_portal();
 
-  if (!config_loaded) {
-    Logger.logMessage("Main", "No config - starting AP mode");
-    web_portal_start_ap();
-  } else {
-    Logger.logMessage("Main", "Config loaded - connecting to WiFi");
-    if (connect_wifi()) {
-      start_mdns();
-    } else {
-      // Hard reset retry - WiFi hardware may be in bad state
-      Logger.logMessage("Main", "WiFi failed - attempting hard reset");
-      Logger.logBegin("WiFi Hard Reset");
-      WiFi.mode(WIFI_OFF);
-      delay(1000);  // Longer delay to fully reset hardware
-      WiFi.mode(WIFI_STA);
-      delay(500);
-      Logger.logEnd("Reset complete");
+    Logger.logMessage("Main", "Setup complete");
+    log_wake_and_key_action();
 
-      // One more attempt after hard reset
-      if (connect_wifi()) {
-        start_mdns();
-      } else {
-        Logger.logMessage("Main", "WiFi failed after reset - fallback to AP");
-        web_portal_start_ap();
-      }
-    }
+    // Snapshot after all subsystems are initialized.
+    device_telemetry_log_memory_snapshot("setup");
+
+    #if HAS_DISPLAY
+    display_manager_set_splash_status("Ready!");
+    delay(2000);
+    display_manager_show_info();
+    screen_saver_manager_notify_activity(false);
+    #endif
+    return;
   }
 
-  // Initialize web portal AFTER WiFi is started
-  web_portal_init(&device_config);
-
-  #if HAS_MQTT
-  // Initialize MQTT manager (will only connect/publish when configured)
-  char sanitized[CONFIG_DEVICE_NAME_MAX_LEN];
-  config_manager_sanitize_device_name(device_config.device_name, sanitized, sizeof(sanitized));
-  mqtt_manager.begin(&device_config, device_config.device_name, sanitized);
-  #endif
-
-  lastHeartbeat = millis();
+  // Photoframe mode (battery/power optimized): no WiFi, no portal.
   Logger.logMessage("Main", "Setup complete");
+  log_wake_and_key_action();
 
-  // Snapshot after all subsystems are initialized.
-  device_telemetry_log_memory_snapshot("setup");
+  char bmp_path[128];
+  bmp_path[0] = '\0';
+  bool bmp_ok = false;
+  if (sd_ok) {
+    bmp_ok = photoframe_sd_pick_random_bmp(bmp_path, sizeof(bmp_path));
+  }
 
-  #if HAS_DISPLAY
-  // Show splash for minimum duration to ensure visibility
-  display_manager_set_splash_status("Ready!");
-  delay(2000);  // 2 seconds to see splash + status updates
+  if (sd_ok && bmp_ok) {
+    Logger.logMessagef("Photoframe", "Selected BMP: %s", bmp_path);
+    bool render_ok = eink_it8951_render_bmp_from_sd(bmp_path);
+    if (!render_ok) {
+      Logger.logMessage("Photoframe", "ERROR: Failed to render BMP");
+    }
+  } else {
+    if (!sd_ok) Logger.logMessage("Photoframe", "ERROR: SD init failed");
+    else Logger.logMessage("Photoframe", "ERROR: No BMP found");
+  }
 
-  // Navigate to info screen
-  display_manager_show_info();
-
-  // Start the screen saver inactivity timer after the first runtime screen is visible.
-  // This avoids counting boot + splash time as "inactivity".
-  screen_saver_manager_notify_activity(false);
-  #endif
+  enter_deep_sleep_seconds(PHOTOFRAME_SLEEP_SECONDS);
 }
 
 void loop()
 {
+  if (g_run_mode != RunMode::Portal) {
+    // In photoframe modes we should never reach loop (we deep-sleep in setup),
+    // but guard anyway.
+    delay(100);
+    return;
+  }
+
   #if HAS_DISPLAY
   screen_saver_manager_loop();
   #endif

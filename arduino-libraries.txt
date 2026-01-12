@@ -36,3 +36,8 @@ lvgl@8.4.0
 GFX Library for Arduino@1.6.2
 ESP32_Display_Panel@0.1.4
 ESP32_IO_Expander@0.0.2
+
+# E-ink (IT8951 controller)
+# Renderer uses GxEPD2 headers (e.g. GxEPD2_BW.h + it8951/*).
+GxEPD2
+Adafruit GFX Library

@@ -22,6 +22,13 @@ LogManager::LogManager() {
 // Initialize (sets baud rate for Serial)
 void LogManager::begin(unsigned long baud) {
     Serial.begin(baud);
+
+    // For native USB CDC targets, Serial may not be connected immediately.
+    // Wait briefly so early boot logs are not lost.
+    unsigned long start = millis();
+    while (!Serial && (millis() - start) < 2000) {
+        delay(10);
+    }
 }
 
 // Get indentation string based on nesting level
